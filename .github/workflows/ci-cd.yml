@@ -1,0 +1,84 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
+
+permissions:
+  contents: read
+
+env:
+  GCP_PROJECT: phupha-chatbot
+  GCP_REGION: asia-southeast1
+  AR_REPO: chatbot-repo
+  SERVICE_NAME: hospital-chatbot-v5   # same name as in deploy.sh
+
+jobs:
+  # CI: runs on every push and pull request
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"      # same version as the Dockerfile
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest
+
+      - name: Run unit tests
+        env:
+          GEMINI_API_KEY: test-key    # fake: config.py needs a value, tests mock the LLM
+        run: python -m pytest tests/test_skills.py -q
+
+      - name: Check that the Docker image builds
+        run: docker build -t chatbot-test .
+
+  # CD: runs only when you press "Run workflow" on main, and only if tests pass
+  deploy:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: deploy-production    # never run two deployments at once
+    permissions:
+      contents: read
+      id-token: write                 # lets GitHub log in to GCP without a key file
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log in to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Build and push image
+        run: |
+          IMAGE="$GCP_REGION-docker.pkg.dev/$GCP_PROJECT/$AR_REPO/$SERVICE_NAME:$GITHUB_SHA"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          gcloud auth configure-docker "$GCP_REGION-docker.pkg.dev" --quiet
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      # Only the image changes. The service keeps its current env vars,
+      # memory, and instance settings, so no .env.yaml is needed here.
+      - name: Deploy to Cloud Run
+        run: |
+          gcloud run deploy "$SERVICE_NAME" \
+            --image "$IMAGE" \
+            --region "$GCP_REGION" \
+            --project "$GCP_PROJECT" \
+            --quiet
+
+      - name: Check that the live service responds
+        run: |
+          URL=$(gcloud run services describe "$SERVICE_NAME" \
+            --region "$GCP_REGION" --project "$GCP_PROJECT" \
+            --format "value(status.url)")
+          curl --fail --retry 5 --retry-all-errors --retry-delay 5 "$URL/health"
