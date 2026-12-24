@@ -41,7 +41,7 @@ from .tracer import write_token_log
 log = logging.getLogger(__name__)
 _client = OpenAI(api_key=GEMINI_API_KEY, base_url=GEMINI_BASE_URL)
 
-
+# Add comment here for test CI/CD
 # ---------------------------------------------------------------------------
 # Language helper
 # ---------------------------------------------------------------------------
